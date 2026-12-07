@@ -47,17 +47,14 @@ WORKER_PID=""
 mkfifo "$QUEUE_FIFO"
 touch "$QUEUE_LIST" "$CURRENT_FILE" "$WORKER_LOG"
 
-# ワーカー側のFD 3でFIFOを開きっぱなしにし、ライター側のブロッキングやEOFを防ぐ
-exec 3<>"$QUEUE_FIFO"
-
 cleanup() {
     echo ""
     echo "🛑 Shutting down downloader..."
     touch "$STOP_FLAG"
-    exec 3>&- 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
     if [ -n "$WORKER_PID" ] && kill -0 "$WORKER_PID" 2>/dev/null; then
-        # 子プロセス（yt-dlp等）も含めて終了
         pkill -P "$WORKER_PID" 2>/dev/null || true
+        kill "$WORKER_PID" 2>/dev/null || true
         wait "$WORKER_PID" 2>/dev/null || true
     fi
     rm -rf "$TMP_DIR"
@@ -68,6 +65,7 @@ trap cleanup EXIT INT TERM
 print_queue_status() {
     local current
     current=$(cat "$CURRENT_FILE" 2>/dev/null)
+    echo ""
     echo "--- 📋 Queue Status ---"
     if [ -n "$current" ]; then
         echo "▶️  Downloading now: $current"
@@ -84,17 +82,10 @@ print_queue_status() {
 }
 
 download_worker() {
-    while true; do
-        [ -f "$STOP_FLAG" ] && break
-
-        if ! IFS= read -r next_url <&3; then
-            break
-        fi
-
+    while IFS= read -r next_url; do
         [ -f "$STOP_FLAG" ] && break
         [ -z "$next_url" ] && continue
 
-        # 待機リストから先頭（一致するURL）を1件削除し、現在DL中として記録
         awk -v target="$next_url" '
             BEGIN { removed = 0 }
             !removed && $0 == target { removed = 1; next }
@@ -102,25 +93,78 @@ download_worker() {
         ' "$QUEUE_LIST" > "$QUEUE_LIST.tmp" && mv "$QUEUE_LIST.tmp" "$QUEUE_LIST"
         printf "%s\n" "$next_url" > "$CURRENT_FILE"
 
-        printf "\n⬇️  [Worker] Starting: %s\n" "$next_url" > "$WORKER_LOG"
-        # yt-dlp の詳細ログは WORKER_LOG へ逃がし、入力プロンプトの邪魔をしないようにする
+        {
+            echo ""
+            echo "=== [$(date '+%H:%M:%S')] Starting: $next_url ==="
+        } >> "$WORKER_LOG"
+
         yt-dlp --newline "${YTDLP_OPTS[@]}" "$next_url" >> "$WORKER_LOG" 2>&1
         exit_code=$?
 
         : > "$CURRENT_FILE"
 
         if [[ $exit_code -eq 0 ]]; then
-            printf "✅ [Worker] Completed: %s\n🔗 URL: " "$next_url"
+            printf "\n✅ Completed: %s\n🔗 URL: " "$next_url"
         else
-            printf "⚠️  [Worker] Exit code %d (see %s): %s\n🔗 URL: " "$exit_code" "$WORKER_LOG" "$next_url"
+            printf "\n⚠️  Failed (code %d, log: %s): %s\n🔗 URL: " "$exit_code" "$WORKER_LOG" "$next_url"
         fi
     done
 }
 
-# ワーカーを別プロセスグループで起動し、端末の Ctrl+C が直接 yt-dlp だけを殺してループが壊れるのを防ぐ
-setsid bash -c '
-    source /dev/stdin
-' <<EOF &
+# ワーカーをバックグラウンド起動し、FIFO書き込み側をFD 9で保持
+download_worker < "$QUEUE_FIFO" &
 WORKER_PID=$!
-EOF
-# ※ subshellだと変数スコープが分かれるため、シンプルにバックグラウンド起動する形にします
+exec 9>"$QUEUE_FIFO"
+
+echo ""
+echo "=========================================================="
+echo "🎬 Interactive YouTube MP4 Queue Downloader"
+echo "   - Downloads run ONE BY ONE (never in parallel)"
+echo "   - Paste/type new URLs anytime, even while downloading"
+echo "   - Commands: 'ls' or 'queue' (show status), 'log' (tail log)"
+echo "   - Press Enter (empty) or type 'q' to quit"
+echo "=========================================================="
+
+while true; do
+    if ! IFS= read -r -p "🔗 URL: " url; then
+        break
+    fi
+
+    url="${url#"${url%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    url="${url%\"}"
+    url="${url#\"}"
+    url="${url%\'}"
+    url="${url#\'}"
+
+    if [ -z "$url" ] || [[ "$url" =~ ^(q|quit|exit)$ ]]; then
+        break
+    fi
+
+    if [[ "$url" =~ ^(ls|list|queue|status)$ ]]; then
+        print_queue_status
+        continue
+    fi
+
+    if [[ "$url" == "log" ]]; then
+        echo "--- 📜 Recent Worker Log (last 20 lines) ---"
+        tail -n 20 "$WORKER_LOG" 2>/dev/null || true
+        echo "-------------------------------------------"
+        continue
+    fi
+
+    if grep -Fxq -- "$url" "$QUEUE_LIST"; then
+        echo "⏭️  Already waiting in queue: $url"
+        continue
+    fi
+
+    if [ -s "$CURRENT_FILE" ] && grep -Fxq -- "$url" "$CURRENT_FILE"; then
+        echo "⏭️  Currently downloading: $url"
+        continue
+    fi
+
+    echo "$url" >> "$QUEUE_LIST"
+    printf "%s\n" "$url" >&9
+    pending_count=$(wc -l < "$QUEUE_LIST")
+    echo "📥 Queued ($pending_count waiting): $url"
+done
