@@ -3,7 +3,7 @@
 # Allows queuing new URLs anytime while a download is in progress.
 # Usage: ./interactive_dl.sh
 
-MP4_DIR="/mnt/d/Youtube"
+MP4_DIR="/mnt/d/Youtube/interactive_dl"
 LOG_FILE="$HOME/youtube/logs/archive.txt"
 COOKIES_FILE="$HOME/youtube/cookies.txt"
 
