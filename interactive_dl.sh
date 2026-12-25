@@ -11,31 +11,41 @@ mkdir -p "$MP4_DIR"
 mkdir -p "$(dirname "$LOG_FILE")"
 touch "$LOG_FILE"
 
+# ---------- 基本オプション設定 ----------
 YTDLP_OPTS=(
-    -f "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]"
+    # 音声欠損を防ぐため m4a 固定だけでなく全音声ストリーム結合・フォールバックを許可
+    -f "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
     --merge-output-format mp4
+    --remux-video mp4
+    --audio-multistreams
     --download-archive "$LOG_FILE"
     -o "$MP4_DIR/%(title).50s-%(id)s.%(ext)s"
 
+    # --- 429 Error / BAN対策（レートリミット・ウェイト） ---
     --sleep-requests 1.5
     --sleep-interval 3
     --max-sleep-interval 8
     --limit-rate 10M
 
+    # --- ブラウザヘッダー設定 ---
     --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
+# ---------- Cookiesの適用 ----------
 if [ -f "$COOKIES_FILE" ]; then
     echo "🍪 Using cookies from $COOKIES_FILE"
     YTDLP_OPTS+=(--cookies "$COOKIES_FILE")
 fi
 
+# ---------- Impersonate ターゲットの判定 ----------
 AVAILABLE_TARGET=$(yt-dlp --list-impersonate-targets 2>/dev/null | grep -E "chrome" | head -n 1 | awk '{print $1}')
+
 if [ -n "$AVAILABLE_TARGET" ]; then
     echo "🎭 Using impersonate target: $AVAILABLE_TARGET"
     YTDLP_OPTS+=(--impersonate "$AVAILABLE_TARGET")
 fi
 
+# ---------- キュー・ワーカー管理用の一時領域 ----------
 TMP_DIR=$(mktemp -d)
 QUEUE_FIFO="$TMP_DIR/queue.fifo"
 QUEUE_LIST="$TMP_DIR/pending_urls.txt"
@@ -81,6 +91,29 @@ print_queue_status() {
     echo "---------------------"
 }
 
+check_audio_and_archive() {
+    local url="$1"
+    local video_id out_file audio_count
+
+    command -v ffprobe >/dev/null 2>&1 || return 0
+
+    video_id=$(yt-dlp --get-id "$url" 2>/dev/null | head -n 1)
+    [ -z "$video_id" ] && return 0
+
+    out_file=$(ls -t "$MP4_DIR"/*-"$video_id".mp4 2>/dev/null | head -n 1)
+    [ -z "$out_file" ] && return 0
+
+    audio_count=$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 "$out_file" 2>/dev/null | wc -l)
+    if [ "$audio_count" -eq 0 ]; then
+        # archive.txt から該当IDを除外して次回スキップを防止
+        if [ -f "$LOG_FILE" ]; then
+            grep -v " ${video_id}\$" "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+        fi
+        return 1
+    fi
+    return 0
+}
+
 download_worker() {
     while IFS= read -r next_url; do
         [ -f "$STOP_FLAG" ] && break
@@ -104,7 +137,11 @@ download_worker() {
         : > "$CURRENT_FILE"
 
         if [[ $exit_code -eq 0 ]]; then
-            printf "\n✅ Completed: %s\n🔗 URL: " "$next_url"
+            if check_audio_and_archive "$next_url"; then
+                printf "\n✅ Completed (audio OK): %s\n🔗 URL: " "$next_url"
+            else
+                printf "\n🔇 Completed WITHOUT audio (removed from archive, see %s): %s\n🔗 URL: " "$WORKER_LOG" "$next_url"
+            fi
         else
             printf "\n⚠️  Failed (code %d, log: %s): %s\n🔗 URL: " "$exit_code" "$WORKER_LOG" "$next_url"
         fi
